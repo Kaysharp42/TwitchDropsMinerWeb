@@ -2,7 +2,8 @@ aiohttp>=3.9,<4.0
 yarl>=1.17.0
 Pillow
 pystray
-PyGObject<3.51; sys_platform == "linux"  # required for better system tray support on Linux
+truststore
+zendriver
 
 # web interface dependencies
 Flask>=2.3.0
@@ -14,5 +15,5 @@ argon2-cffi>=23.1.0
 python-dotenv>=1.0.0
 
 # environment-dependent dependencies
+PyGObject<3.51; sys_platform == "linux"  # required for better system tray support on Linux
 pywin32; sys_platform == "win32"
-truststore

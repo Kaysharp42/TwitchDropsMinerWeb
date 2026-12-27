@@ -5,6 +5,8 @@ const BUSY_INTERVAL = 1500;
 const CHANNELS_INTERVAL = 15000;
 const CAMPAIGNS_INTERVAL = 60000;
 const CHANNELS_SHOWN = 8;
+// There is room for all channels next to the rest, same width as in app.css
+const wideScreen = matchMedia('(min-width: 1500px)');
 
 // The address Twitch redirects to after logging in
 const REDIRECT_PATTERN = /^https:\/\/www\.twitch\.tv\/\S*#access_token=\w+/;
@@ -255,17 +257,23 @@ const mining = {
             }
         } else {
             const reasons = (settings?.priority || []).map(name => ({ ...NO_CAMPAIGN, ...games.get(name), name }));
-            fill('now', [status, settings, reasons.map(g => [g.name, g.text])], () => buildIdle(status, settings, reasons));
+            fill('now', [status, settings, Boolean(campaigns), reasons.map(g => [g.name, g.text])], () => buildIdle(status, settings, reasons));
         }
 
         const next = status.logged_in ? status.wanted_games.filter(name => name !== status.current_game && games.has(name)).map(name => games.get(name)) : [];
-        fill('next', next, () => next.length ? [
+        const picking = status.logged_in && settings?.priority_mode === 'PRIORITY_ONLY' && !settings.priority.length;
+        const suggested = picking ? [...games.values()].filter(g => g.state === 'earnable' && !settings.exclude.includes(g.name))
+            .sort((a, b) => a.end.localeCompare(b.end)) : [];
+        fill('next', [next, suggested], () => next.length ? [
             h('header', { class: 'section-head' }, h('h2', {}, 'Up next'), h('a', { href: '#games' }, 'Edit my games')),
-            h('ol', { class: 'covers small' }, next.slice(0, 8).map(game => cover(game))),
+            h('ol', { class: 'covers small' }, next.slice(0, 20).map(game => cover(game))),
+        ] : suggested.length ? [
+            h('header', { class: 'section-head' }, h('h2', {}, 'Ending soonest'), h('a', { href: '#games' }, 'See all games')),
+            h('ul', { class: 'covers small' }, suggested.slice(0, 20).map(game => cover(game, addButton(game)))),
         ] : null);
 
         const online = data.channels.filter(c => c.can_watch);
-        fill('channels', [status.logged_in && online.map(c => [c.name, c.game, c.viewers, c.current]), ui.allChannels, ui.channelSearch],
+        fill('channels', [status.logged_in && online.map(c => [c.name, c.game, c.viewers, c.current]), ui.allChannels, ui.channelSearch, wideScreen.matches],
             () => status.logged_in && online.length ? buildChannels(online) : null);
     },
 };
@@ -350,11 +358,12 @@ function buildChannels(online) {
     const search = ui.channelSearch.toLowerCase();
     const found = online.filter(c => `${c.name} ${c.game}`.toLowerCase().includes(search))
         .sort((a, b) => b.current - a.current);
-    const shown = ui.allChannels ? found : found.slice(0, CHANNELS_SHOWN);
+    const all = ui.allChannels || wideScreen.matches;
+    const shown = all ? found : found.slice(0, CHANNELS_SHOWN);
     return [
-        h('header', { class: 'section-head' }, h('h2', {}, 'Live channels'),
-            ui.allChannels && searchBox('Find a channel', ui.channelSearch, value => { ui.channelSearch = value; update(); }),
-            online.length > CHANNELS_SHOWN && button(ui.allChannels ? 'Show less' : `Show all ${online.length}`,
+        h('header', { class: 'section-head' }, h('h2', {}, 'Live channels', all && h('span', { class: 'count' }, online.length)),
+            all && searchBox('Find a channel', ui.channelSearch, value => { ui.channelSearch = value; update(); }),
+            !wideScreen.matches && online.length > CHANNELS_SHOWN && button(ui.allChannels ? 'Show less' : `Show all ${online.length}`,
                 () => { ui.allChannels = !ui.allChannels; ui.channelSearch = ''; update(); }, { kind: 'quiet', key: 'all channels' })),
         h('ul', { class: 'channels' }, shown.map(channel => h('li', { class: channel.current ? 'on' : '' },
             h('strong', {}, channel.name),
@@ -789,6 +798,7 @@ if (!localStorage.getItem('auth_token')) {
     const details = document.getElementById('details');
     details.addEventListener('close', () => { ui.openGame = null; });
     details.addEventListener('click', event => { if (event.target === details) details.close(); });
+    wideScreen.addEventListener('change', update);
     window.addEventListener('focus', submitFromClipboard);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshStatus(); });
 

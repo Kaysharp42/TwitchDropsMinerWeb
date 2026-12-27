@@ -14,7 +14,10 @@ if (typeof getAuthHeaders === 'undefined') {
 const LOGIN_BUTTON_HTML = '<i class="fas fa-sign-in-alt mr-1"></i> Login with Twitch';
 const AUTH_POLL_INTERVAL = 2000;
 
+const REDIRECT_PATTERN = /^https:\/\/www\.twitch\.tv\/\S*#access_token=\w+/;
+
 let authCheckInterval = null;
+let lastSubmittedUrl = null;
 
 // Exported globally so it can be called from main.js
 window.initiateLogin = function() {
@@ -86,8 +89,8 @@ function showLoginModal(data) {
                             <i class="fab fa-twitch mr-2"></i>Open Twitch login
                         </a></li>
                     <li class="mb-3">Once the Twitch home page opens, copy the whole address from the address bar.
-                        It contains <code>#access_token=</code>.</li>
-                    <li>Paste it below. Don't share it, as it gives access to your account.</li>
+                        It contains <code>#access_token=</code>. Don't share it, as it gives access to your account.</li>
+                    <li>Come back to this tab and allow clipboard access if asked. If nothing happens, paste the address below.</li>
                 </ol>
                 <form id="auth-token-form" class="flex">
                     <input id="auth-token-input" type="password" autocomplete="off" required
@@ -106,18 +109,41 @@ function showLoginModal(data) {
     setAuthStatus('Waiting for login...', 'purple');
 
     document.getElementById('auth-login-link').href = data.login_url;
-    document.getElementById('auth-token-form').addEventListener('submit', submitToken);
+    document.getElementById('auth-token-form').addEventListener('submit', event => {
+        event.preventDefault();
+        submitToken(document.getElementById('auth-token-input').value);
+    });
+    document.getElementById('auth-token-input').addEventListener('input', event => {
+        const url = event.target.value.trim();
+        if (REDIRECT_PATTERN.test(url)) submitToken(url);
+    });
+    lastSubmittedUrl = null;
+    window.addEventListener('focus', submitFromClipboard);
     document.getElementById('close-modal').addEventListener('click', closeLoginModal);
 }
 
 function closeLoginModal() {
     stopAuthPolling();
+    window.removeEventListener('focus', submitFromClipboard);
     document.getElementById('auth-modal')?.remove();
     resetLoginButton();
 }
 
-function submitToken(event) {
-    event.preventDefault();
+// Finishes the login once the user comes back to this tab with the address copied.
+// The clipboard is only available on localhost or HTTPS, and only if the user allows it.
+async function submitFromClipboard() {
+    if (!navigator.clipboard?.readText) return;
+    try {
+        const url = (await navigator.clipboard.readText()).trim();
+        if (authCheckInterval && url !== lastSubmittedUrl && REDIRECT_PATTERN.test(url)) submitToken(url);
+    } catch (error) {
+        // no permission, the address can still be pasted in
+        console.debug('Clipboard not available:', error);
+    }
+}
+
+function submitToken(url) {
+    lastSubmittedUrl = url;
     const input = document.getElementById('auth-token-input');
     const button = document.getElementById('auth-token-submit');
     button.disabled = true;
@@ -126,7 +152,7 @@ function submitToken(event) {
     fetch('/api/twitch_submit_token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-        body: JSON.stringify({ url: input.value })
+        body: JSON.stringify({ url })
     })
     .then(response => response.json())
     .then(data => {

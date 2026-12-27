@@ -101,6 +101,8 @@ function showLoginModal(data) {
         </div>
     `;
     document.body.appendChild(modal);
+    // the modal is invisible without this class, see index.html
+    setTimeout(() => modal.classList.add('opacity-100'), 10);
     setAuthStatus('Waiting for login...', 'purple');
 
     document.getElementById('auth-login-link').href = data.login_url;

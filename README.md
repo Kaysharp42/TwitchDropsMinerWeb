@@ -74,14 +74,13 @@ Every several seconds, the application pretends to watch a particular stream by 
 
 The dashboard allows you to monitor and control the Twitch Drops Miner from any browser. Key features include:
 
-- Real-time monitoring of active channels and campaigns
-- View drop progress and claim completed drops directly through the dashboard
-- Check your drop inventory with claimed and pending items
+- See the current reward, the time left and the channel being watched
+- Choose which games to mine, and in which order, with changes applied right away
+- Find out why nothing is being mined, and what to do about it
 - Switch channels remotely to watch different streams
+- See which rewards are in progress and which are claimed
 - Login to Twitch through the dashboard
-- Mobile-friendly responsive design
-- Twitch-inspired user interface with status indicators
-- Notifications for successful actions and errors
+- Works on phones, tablets and desktops, in dark or light mode
 
 #### Getting Started with the Dashboard:
 
@@ -91,18 +90,16 @@ The dashboard allows you to monitor and control the Twitch Drops Miner from any 
 
 #### Key Features:
 
-- **Authentication**: Use the Login tab to login to Twitch directly from the dashboard
-- **Channel Switching**: Click the "Watch" button next to any channel in the channels list to immediately switch to that stream
-- **Claim Drops**: When a drop is ready to be claimed (100% progress), a "Claim Now" button will appear, allowing you to claim the drop directly from the dashboard
-- **Inventory Management**: View your pending and claimed drops in the Inventory tab
-- **Real-time Updates**: The interface automatically refreshes every 10 seconds to show the latest status
+- **Mining**: The current reward and channel, what's up next, and the live channels. Use "Watch" next to a channel to switch to it. That channel is kept until it has no drops left for you, you press "Choose automatically", or you change your games
+- **Games**: Everything about what gets mined: your own list, which goes first, whether to mine other games too, and games to skip
+- **Rewards**: Rewards in progress and already claimed. Finished rewards are claimed automatically
+- **Settings**: Accounts, badges and emotes, theme, proxy and restarting the miner
 
 #### How to Use:
 
-1. **Login**: Go to the Login tab and click "Login with Twitch" and follow the steps shown: log in on the Twitch page, then paste the address you end up on back into the dashboard
-2. **Switch Channels**: Go to the Channels tab and click "Watch" next to any channel to start watching that stream
-3. **Claim Drops**: When a drop is ready to be claimed, go to the Inventory tab and click "Claim Now" next to the completed drop
-4. **Monitor Progress**: The dashboard shows your current mining status and drop progress in real-time
+1. **Login**: Follow the steps shown on the Mining page: log in on the Twitch page, then paste the address you end up on back into the dashboard
+2. **Choose games**: On the Games page, add the games you want, or choose "My games first" to have everything else mined too
+3. **Done**: Mining starts by itself, and continues by itself whenever there is something to earn
 
 ### Pictures:
 

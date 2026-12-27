@@ -39,6 +39,11 @@ def initialize(loop, twitch_instance):
     main_event_loop = loop
 
 
+def _call_miner(func, *args) -> None:
+    """Call a miner's function from within its event loop, as Flask runs in a separate thread."""
+    main_event_loop.call_soon_threadsafe(func, *args)
+
+
 def _get_gui():
     """Get the GUI instance from the twitch client.
     In headless/web mode this is a DummyGUI that captures real data.
@@ -165,10 +170,11 @@ def status(username=None):
         if hasattr(twitch, '_auth_state') and hasattr(twitch._auth_state, 'user_id'):
             user_id = twitch._auth_state.user_id
             if user_id != 0:
-                twitch_username = str(user_id)
+                twitch_username = twitch._auth_state.login or str(user_id)
 
         # Channel info — prefer GUI stub data, fall back to twitch internals
         current_channel = None
+        current_channel_url = None
         current_game = None
         current_channel_status = 'NONE'
 
@@ -176,6 +182,7 @@ def status(username=None):
             watching = gui.channels.watching
             if watching is not None:
                 current_channel = watching.name
+                current_channel_url = str(watching.url)
                 current_channel_status = 'ONLINE' if watching.online else 'OFFLINE'
                 if watching.game:
                     current_game = watching.game.name
@@ -183,6 +190,7 @@ def status(username=None):
             watching_channel = twitch.watching_channel.get_with_default(None)
             if watching_channel:
                 current_channel = watching_channel.name
+                current_channel_url = str(watching_channel.url)
                 current_channel_status = 'ONLINE' if watching_channel.online else 'OFFLINE'
                 if watching_channel.game:
                     current_game = watching_channel.game.name
@@ -223,6 +231,7 @@ def status(username=None):
             'status_message': status_message,
             'username': twitch_username,
             'current_channel': current_channel,
+            'current_channel_url': current_channel_url,
             'current_game': current_game,
             'current_channel_status': current_channel_status,
             'current_drop': current_drop,
@@ -230,6 +239,16 @@ def status(username=None):
             'time_remaining': time_remaining,
             'inventory_pending': inventory_pending,
             'icon_state': icon_state,
+            'logged_in': _is_twitch_logged_in(twitch._auth_state),
+            # only set while waiting for the user to log in, and not while connecting
+            'login_url': (
+                str(twitch._auth_state.web_login_url)
+                if twitch._auth_state._web_token is not None else None
+            ),
+            'busy': twitch._state_change.is_set(),
+            'channel_selected': twitch.selected_channel_id is not None,
+            'wanted_games': [game.name for game in twitch.wanted_games],
+            'active_drop': _get_active_drop(),
         }
         return jsonify(current_status)
     except Exception as e:
@@ -287,6 +306,9 @@ def campaigns(username=None):
                 campaign_data['expired'] = campaign.expired if hasattr(campaign, 'expired') else False
                 campaign_data['linked'] = campaign.linked if hasattr(campaign, 'linked') else False
                 campaign_data['eligible'] = campaign.eligible if hasattr(campaign, 'eligible') else False
+                campaign_data['can_earn'] = campaign.can_earn()
+                campaign_data['badge_or_emote'] = campaign.has_badge_or_emote
+                campaign_data['link_url'] = campaign.link_url
                 campaign_data['finished'] = campaign.finished if hasattr(campaign, 'finished') else False
                   # Check if the campaign is excluded based on settings
                 campaign_data['excluded'] = False
@@ -306,8 +328,10 @@ def campaigns(username=None):
                         drop_data = {
                             'id': drop.id if hasattr(drop, 'id') else 'unknown',
                             'name': drop.name if hasattr(drop, 'name') else 'Unknown Drop',
+                            'rewards': [benefit.name for benefit in drop.benefits],
                             'image_url': image_url,
-                            'claimed': drop.claimed if hasattr(drop, 'claimed') else False,
+                            'can_claim': drop.can_claim,
+                            'claimed': drop.is_claimed,
                             'current_minutes': drop.current_minutes if hasattr(drop, 'current_minutes') else 0,
                             'required_minutes': drop.required_minutes if hasattr(drop, 'required_minutes') else 0,
                             'remaining_minutes': drop.remaining_minutes if hasattr(drop, 'remaining_minutes') else 0,
@@ -392,6 +416,7 @@ def channels(username=None):
                 'has_drops': getattr(channel, 'drops_enabled', False),
                 'acl_based': getattr(channel, 'acl_based', False),
                 'tags': list(channel.tags) if getattr(channel, 'tags', None) else [],
+                'can_watch': twitch.can_watch(channel),
                 'current': (watching_id is not None and getattr(channel, 'iid', None) == watching_id),
             }
             channels_data.append(channel_data)
@@ -441,7 +466,7 @@ def inventory(username=None):
                         drop_data['game'] = None
                     
                     # Check if drop is claimed or pending
-                    if hasattr(drop, 'claimed') and drop.claimed:
+                    if drop.is_claimed:
                         drop_data['claim_time'] = drop.claim_time.isoformat() if hasattr(drop, 'claim_time') and drop.claim_time else None
                         inventory_data['claimed'].append(drop_data)
                     else:
@@ -668,7 +693,7 @@ def twitch_logout(username=None):
                 
             # Change state to IDLE
             if hasattr(twitch, 'change_state') and hasattr(State, 'IDLE'):
-                twitch.change_state(State.RELOAD)
+                _call_miner(twitch.change_state, State.RELOAD)
                 
             logger.info("Logout completed successfully")
 
@@ -744,7 +769,7 @@ def claim_drop(drop_id, username=None):
         # This will force a state change to claim the drop
         twitch.current_drop = found_drop
         if hasattr(State, 'INVENTORY_FETCH'):  # Use INVENTORY_FETCH as fallback for DROP_CLAIM
-            twitch.change_state(State.INVENTORY_FETCH)
+            _call_miner(twitch.change_state, State.INVENTORY_FETCH)
         
         return jsonify({
             'success': True, 
@@ -785,10 +810,14 @@ def set_channel(channel_name, username=None):
                 'success': False,
                 'message': f'No channel found with name: {channel_name}'
             }), 404
-              # Set the channel and change state to channel watch
-        twitch.current_channel = found_channel
-        if hasattr(twitch, 'change_state') and hasattr(State, 'CHANNEL_SWITCH'):
-            twitch.change_state(State.CHANNEL_SWITCH)
+
+        if not twitch.can_watch(found_channel):
+            return jsonify({
+                'success': False,
+                'message': f"{found_channel.name} has no drops you can earn right now"
+            }), 409
+
+        _call_miner(twitch.select_channel, found_channel.id)
         
         return jsonify({
             'success': True, 
@@ -814,16 +843,37 @@ def switch_channel(username=None):
                 'message': 'Not logged in'
             }), 401
         
-        # Change state to channel watch
-        twitch.switch_channel()
-        
+        channels = sorted(
+            (channel for channel in list(twitch.channels.values()) if twitch.can_watch(channel)),
+            key=twitch.get_priority,
+        )
+        watching = twitch.watching_channel.get_with_default(None)
+        if not any(channel != watching for channel in channels):
+            return jsonify({
+                'success': False,
+                'message': 'There is no other channel to switch to right now'
+            }), 409
+        index = channels.index(watching) + 1 if watching in channels else 0
+        channel = channels[index % len(channels)]
+        _call_miner(twitch.select_channel, channel.id)
+
         return jsonify({
-            'success': True, 
-            'message': 'Switching to the next channel'
+            'success': True,
+            'message': f'Switching to {channel.name}'
         })
     except Exception as e:
         logger.error(f"Error switching channel: {e}")
         return jsonify({'error': str(e)}), 500
+
+@app.route('/api/auto_channel', methods=['POST'])
+@auth_required
+def auto_channel(username=None):
+    """Stop using the channel picked by the user, and choose one automatically again"""
+    if tdm_instance is None:
+        return jsonify({'error': 'Miner not initialized'}), 503
+    _call_miner(tdm_instance.select_channel, None)
+    return jsonify({'success': True})
+
 
 @app.route('/api/settings')
 @auth_required
@@ -842,6 +892,8 @@ def settings(username=None):
             'autostart_tray': twitch.settings.autostart_tray if hasattr(twitch, 'settings') else False,
             'connection_quality': twitch.settings.connection_quality if hasattr(twitch, 'settings') else 1,
             'tray_notifications': twitch.settings.tray_notifications if hasattr(twitch, 'settings') else True,
+            'enable_badges_emotes': twitch.settings.enable_badges_emotes,
+            'available_drops_check': twitch.settings.available_drops_check,
             'priority_mode': twitch.settings.priority_mode.name if hasattr(twitch, 'settings') else 'PRIORITY_ONLY',
             'available_languages': [],  # TODO: expose from translate.py if needed
             'available_games': list(set(game.name for game in twitch.inventory_games())) if hasattr(twitch, 'inventory_games') else []
@@ -877,7 +929,15 @@ def update_settings(username=None):
                 
         if 'proxy' in data:
             from yarl import URL
-            twitch.settings.proxy = URL(data['proxy'])
+            try:
+                proxy = URL(data['proxy'].strip())
+            except (AttributeError, ValueError):
+                proxy = None
+            if proxy is None or str(proxy) and not (
+                proxy.scheme in ('http', 'https') and proxy.host
+            ):
+                return jsonify({'error': 'The proxy address has to look like http://address:port'}), 400
+            twitch.settings.proxy = proxy
             
         if 'language' in data:
             twitch.settings.language = data['language']
@@ -896,6 +956,10 @@ def update_settings(username=None):
             except ValueError:
                 pass
         
+        for key in ('enable_badges_emotes', 'available_drops_check'):
+            if key in data:
+                setattr(twitch.settings, key, bool(data[key]))
+
         if 'priority' in data and isinstance(data['priority'], list):
             twitch.settings.priority = data['priority']
             
@@ -907,8 +971,11 @@ def update_settings(username=None):
         
         # If reload requested, trigger inventory fetch
         if data.get('reload', False):
-            from constants import State
-            twitch.change_state(State.INVENTORY_FETCH)
+            _call_miner(twitch.change_state, State.INVENTORY_FETCH)
+        elif not data.keys().isdisjoint((
+            'priority_mode', 'priority', 'exclude', 'enable_badges_emotes', 'available_drops_check'
+        )):
+            _call_miner(twitch.request_games_update)
         
         return jsonify({'success': True})
     except Exception as e:
@@ -1085,7 +1152,7 @@ def refresh_inventory(username=None):
         twitch = tdm_instance
         
         # Change state to fetch inventory
-        twitch.change_state(State.INVENTORY_FETCH)
+        _call_miner(twitch.change_state, State.INVENTORY_FETCH)
         
         return jsonify({
             'success': True,
@@ -1107,7 +1174,7 @@ def reload(username=None):
         twitch = tdm_instance
         
         # Reload the miner
-        twitch.reload()
+        _call_miner(twitch.reload)
         
         return jsonify({
             'success': True,
@@ -1118,55 +1185,42 @@ def reload(username=None):
         return jsonify({'error': str(e)}), 500
 
 
+def _get_active_drop() -> Dict[str, Any] | None:
+    twitch = tdm_instance
+    gui = _get_gui()
+    source = 'gui'
+    drop = gui.progress.current_drop if gui else None
+    if drop is None:
+        source = 'gql'
+        drop = twitch.get_active_drop(twitch.watching_channel.get_with_default(None))
+    if drop is None:
+        return None
+    return {
+        'source': source,
+        'name': drop.name,
+        'campaign_name': drop.campaign.name,
+        'campaign_id': drop.campaign.id,
+        'game': drop.campaign.game.name,
+        'current_minutes': drop.current_minutes,
+        'required_minutes': drop.required_minutes,
+        'remaining_minutes': drop.remaining_minutes,
+        'progress_percentage': drop.progress_percentage,
+        'drop_id': drop.id,
+        'image_url': drop.benefits[0].image_url if drop.benefits else None,
+    }
+
+
 @app.route('/api/active_drop')
 @auth_required
 def active_drop(username=None):
-    """Return the currently active drop, preferring GUI stub progress data."""
+    """Return the currently active drop"""
     if tdm_instance is None:
         return jsonify({'error': 'Miner not initialized'}), 503
-
     try:
-        twitch = tdm_instance
-        gui = _get_gui()
-
-        drop = None
-        source = 'gql'
-
-        # Prefer the GUI stub's tracked drop (set by progress.display())
-        if gui and hasattr(gui, 'progress'):
-            drop = gui.progress.current_drop
-            if drop is not None:
-                source = 'gui'
-
-        # Fall back to get_active_drop
-        if drop is None:
-            watching_channel = twitch.watching_channel.get_with_default(None)
-            drop = twitch.get_active_drop(watching_channel)
-
+        drop = _get_active_drop()
         if drop is None:
             return jsonify({'active_drop': None})
-
-        # Get image URL from the first benefit
-        image_url = None
-        if getattr(drop, 'benefits', None) and len(drop.benefits) > 0:
-            image_url = getattr(drop.benefits[0], 'image_url', None)
-
-        result = {
-            'source': source,
-            'name': drop.name,
-            'campaign_name': getattr(drop.campaign, 'name', None) if getattr(drop, 'campaign', None) else None,
-            'game': drop.campaign.game.name if getattr(drop, 'campaign', None) and getattr(drop.campaign, 'game', None) else None,
-            'current_minutes': drop.current_minutes,
-            'required_minutes': drop.required_minutes,
-            'remaining_minutes': drop.remaining_minutes,
-            'progress_percentage': drop.progress_percentage if hasattr(drop, 'progress_percentage') else round(drop.progress * 100),
-            'last_update': datetime.now(timezone.utc).isoformat(),
-            'drop_id': getattr(drop, 'id', None),
-            'image_url': image_url,
-        }
-
-        return jsonify(result)
-
+        return jsonify({**drop, 'last_update': datetime.now(timezone.utc).isoformat()})
     except Exception as e:
         logger.error(f"Error getting active drop: {e}")
         return jsonify({'error': str(e)}), 500

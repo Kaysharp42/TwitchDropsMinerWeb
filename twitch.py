@@ -210,6 +210,7 @@ class _AuthState:
         self.session_id: str
         self.access_token: str
         self.client_version: str
+        self.login: str | None = None  # the account's username
         # web mode login: set while waiting for a token to be provided via the web interface
         self._web_token: asyncio.Future[str] | None = None
 
@@ -581,6 +582,7 @@ class _AuthState:
             else:
                 raise RuntimeError("Login verification failure (step #1)")
             self.user_id = int(validate_response["user_id"])
+            self.login = validate_response.get("login")
             cookie["persistent"] = str(self.user_id)
             logger.info(f"Login successful, user ID: {self.user_id}")
             if self._twitch.gui_enabled:
@@ -635,6 +637,9 @@ class Twitch:
         self.watching_channel: AwaitableValue[Channel] = AwaitableValue()
         self._watching_task: asyncio.Task[None] | None = None
         self._watching_restart = asyncio.Event()
+        # web mode: channel picked by the user, kept for as long as it can be watched
+        self.selected_channel_id: int | None = None
+        self._games_update_task: asyncio.Task[None] | None = None
         # Websocket
         self.websocket = WebsocketPool(self)
         # Maintenance task
@@ -801,7 +806,30 @@ class Twitch:
         """
         logger.info("Switching channel")
         self.change_state(State.CHANNEL_SWITCH)
-        
+
+    def select_channel(self, channel_id: int | None) -> None:
+        """
+        Web mode: watch the given channel, or go back to choosing one automatically with None.
+        """
+        self.selected_channel_id = channel_id
+        self.switch_channel()
+
+    def request_games_update(self) -> None:
+        """
+        Web mode: apply the changed game settings, without having to reload.
+        """
+        if self._games_update_task is not None:
+            self._games_update_task.cancel()
+        self._games_update_task = asyncio.create_task(self._games_update())
+
+    async def _games_update(self) -> None:
+        # wait for more changes, as each update looks up the channels again
+        await asyncio.sleep(1)
+        # the flag stays set while the miner is busy, and a state set then would be overwritten
+        while self._state_change.is_set():
+            await asyncio.sleep(0.5)
+        self.selected_channel_id = None
+        self.change_state(State.GAMES_UPDATE)
 
     async def _run(self):
         """
@@ -1091,7 +1119,9 @@ class Twitch:
                 if self.gui_enabled:
                     selected_channel = self.gui.channels.get_selection()
                 else:
-                    selected_channel = None
+                    selected_channel = channels.get(self.selected_channel_id)
+                    if selected_channel is None or not self.can_watch(selected_channel):
+                        self.selected_channel_id = None
                 if selected_channel is not None and self.can_watch(selected_channel):
                     # selected channel is checked first, and set as long as we can watch it
                     new_watching = selected_channel
@@ -1295,6 +1325,9 @@ class Twitch:
         watching_channel = self.watching_channel.get_with_default(None)
         if watching_channel is None or not self.can_watch(watching_channel):
             return True
+        if watching_channel.id == self.selected_channel_id:
+            # the user picked this channel
+            return False
         channel_order = self.get_priority(channel)
         watching_order = self.get_priority(watching_channel)
         return (

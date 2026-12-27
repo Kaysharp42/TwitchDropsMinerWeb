@@ -79,26 +79,23 @@ function showLoginModal(data) {
                 </button>
             </div>
             <div class="p-4">
-                <p id="auth-browser-info" class="mb-4">
-                    A browser window is opening on this computer. Log in to Twitch there, and it will close by itself.
-                </p>
-                <details id="auth-manual">
-                    <summary class="cursor-pointer mb-2">Log in manually</summary>
-                    <ol class="list-decimal ml-6 mb-3">
-                        <li>Open the <a id="auth-login-link" target="_blank" rel="noopener noreferrer" class="text-blue-600 hover:underline">Twitch login page</a>
-                            and log in with your username and password ("Sign in with Google" doesn't work here).</li>
-                        <li>Once the Twitch home page opens, copy the whole address from the address bar.
-                            It contains <code>#access_token=</code>.</li>
-                        <li>Paste it below. Don't share it, as it gives access to your account.</li>
-                    </ol>
-                    <form id="auth-token-form" class="flex">
-                        <input id="auth-token-input" type="password" autocomplete="off" required
-                            placeholder="https://www.twitch.tv/#access_token=..."
-                            class="flex-grow border rounded px-2 py-1 mr-2 text-gray-800">
-                        <button id="auth-token-submit" type="submit"
-                            class="bg-purple-600 hover:bg-purple-700 text-white font-bold py-1 px-4 rounded">Log in</button>
-                    </form>
-                </details>
+                <ol class="list-decimal ml-6 mb-3">
+                    <li class="mb-3">Log in on the Twitch page. If you get an error with "Sign in with Google", use your username and password.
+                        <a id="auth-login-link" target="_blank" rel="noopener noreferrer"
+                            class="block w-max mt-2 bg-purple-600 hover:bg-purple-700 text-white font-bold py-2 px-4 rounded">
+                            <i class="fab fa-twitch mr-2"></i>Open Twitch login
+                        </a></li>
+                    <li class="mb-3">Once the Twitch home page opens, copy the whole address from the address bar.
+                        It contains <code>#access_token=</code>.</li>
+                    <li>Paste it below. Don't share it, as it gives access to your account.</li>
+                </ol>
+                <form id="auth-token-form" class="flex">
+                    <input id="auth-token-input" type="password" autocomplete="off" required
+                        placeholder="https://www.twitch.tv/#access_token=..."
+                        class="flex-grow border rounded px-2 py-1 mr-2 text-gray-800">
+                    <button id="auth-token-submit" type="submit"
+                        class="bg-purple-600 hover:bg-purple-700 text-white font-bold py-1 px-4 rounded">Log in</button>
+                </form>
                 <p class="mt-4"><span id="auth-status-text"></span></p>
             </div>
         </div>
@@ -107,15 +104,8 @@ function showLoginModal(data) {
     setAuthStatus('Waiting for login...', 'purple');
 
     document.getElementById('auth-login-link').href = data.login_url;
-    document.getElementById('auth-browser-info').hidden = !data.browser;
-    document.getElementById('auth-manual').open = !data.browser;
     document.getElementById('auth-token-form').addEventListener('submit', submitToken);
-    document.getElementById('close-modal').addEventListener('click', () => {
-        closeLoginModal();
-        // closes the login browser window, if there's one open
-        fetch('/api/twitch_cancel_auth', { method: 'POST', headers: getAuthHeaders() })
-            .catch(error => console.error('Login cancel error:', error));
-    });
+    document.getElementById('close-modal').addEventListener('click', closeLoginModal);
 }
 
 function closeLoginModal() {
@@ -153,7 +143,6 @@ function submitToken(event) {
 
 function startAuthPolling() {
     stopAuthPolling();
-    let browserErrorShown = false;
     authCheckInterval = setInterval(() => {
         fetch('/api/twitch_check_auth', { headers: getAuthHeaders() })
             .then(response => response.json())
@@ -167,12 +156,6 @@ function startAuthPolling() {
                         closeLoginModal();
                         document.getElementById('manual-refresh')?.click();
                     }, 1500);
-                } else if (data.browser_error && !browserErrorShown) {
-                    // the browser didn't work out, offer the manual way instead
-                    browserErrorShown = true;
-                    document.getElementById('auth-browser-info').hidden = true;
-                    document.getElementById('auth-manual').open = true;
-                    setAuthStatus(data.browser_error, 'red');
                 }
             })
             .catch(error => console.error('Auth check error:', error));

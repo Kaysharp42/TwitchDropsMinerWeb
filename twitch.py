@@ -212,8 +212,6 @@ class _AuthState:
         self.client_version: str
         # web mode login: set while waiting for a token to be provided via the web interface
         self._web_token: asyncio.Future[str] | None = None
-        self._web_browser_task: asyncio.Task[None] | None = None
-        self.web_login_error: str | None = None
 
     def _hasattrs(self, *attrs: str) -> bool:
         return all(hasattr(self, attr) for attr in attrs)
@@ -248,12 +246,12 @@ class _AuthState:
             self._twitch.gui.help._invalidate_button.config(state="disabled")
 
     @property
-    def login_url(self) -> str:
-        client_id = self._twitch._client_type.CLIENT_ID
-        return (
-            f"https://www.twitch.tv/login?client_id={client_id}&"
-            f"redirect_params=client_id%3D{client_id}%26"
-            "redirect_uri%3Dhttps%253A%252F%252Fwww.twitch.tv%252F%26response_type%3Dtoken"
+    def web_login_url(self) -> URL:
+        # unlike the login page itself, this also handles users already logged in to Twitch
+        return URL("https://id.twitch.tv/oauth2/authorize").with_query(
+            client_id=self._twitch._client_type.CLIENT_ID,
+            redirect_uri="https://www.twitch.tv/",
+            response_type="token",
         )
 
     async def _web_login(self) -> str:
@@ -292,42 +290,6 @@ class _AuthState:
         self._web_token.set_result(token)
         return None
 
-    def start_web_browser_login(self) -> None:
-        self.web_login_error = None
-        if self._web_browser_task is None or self._web_browser_task.done():
-            self._web_browser_task = asyncio.create_task(self._web_browser_login())
-
-    def cancel_web_browser_login(self) -> None:
-        if self._web_browser_task is not None:
-            self._web_browser_task.cancel()
-
-    async def _web_browser_login(self) -> None:
-        # same as '_browser_login', but reports back to the web interface
-        import zendriver
-
-        browser: zendriver.Browser | None = None
-        try:
-            browser = await zendriver.start()
-            await browser.get(self.login_url)
-            while await browser.test_connection() and browser.main_tab is not None:
-                if self._web_token is None:
-                    # already logged in, by pasting the address in
-                    return
-                url = str(browser.main_tab.url)
-                if url.startswith("https://www.twitch.tv/#access_token="):
-                    self.web_login_error = await self.submit_web_token(url)
-                    return
-                await asyncio.sleep(0.5)
-            self.web_login_error = _("login", "browser", "closed_window")
-        except FileNotFoundError:
-            self.web_login_error = _("login", "browser", "not_found")
-        except Exception:
-            logger.exception("Browser login failed")
-            self.web_login_error = "The browser could not be opened."
-        finally:
-            if browser is not None:
-                await browser.stop()
-
     async def _browser_login(self) -> str:
         if not self._twitch.gui_enabled:
             return await self._web_login()
@@ -352,7 +314,11 @@ class _AuthState:
             browser: zendriver.Browser | None = None
             try:
                 browser = await zendriver.start()
-                await browser.get(self.login_url)
+                await browser.get(
+                    f"https://www.twitch.tv/login?client_id={client_info.CLIENT_ID}&"
+                    f"redirect_params=client_id%3D{client_info.CLIENT_ID}%26"
+                    "redirect_uri%3Dhttps%253A%252F%252Fwww.twitch.tv%252F%26response_type%3Dtoken"
+                )
                 # auto login
                 # username_input = await page.select("#login-username")
                 # password_input = await page.select("#password-input")

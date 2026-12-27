@@ -99,7 +99,7 @@ docker run -d \
 ## Initial Setup
 
 1. Access the web interface at http://localhost:8080
-2. Navigate to the Login tab, click "Login with Twitch" and follow the steps shown: log in on the Twitch page with your username and password, then paste the address you end up on back into the dashboard
+2. Navigate to the Login tab, click "Login with Twitch" and follow the steps shown: log in on the Twitch page, then paste the address you end up on back into the dashboard
 3. Configure your preferred settings
 4. The miner will automatically start tracking available drops
 

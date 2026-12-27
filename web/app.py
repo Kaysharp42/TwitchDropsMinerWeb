@@ -512,7 +512,7 @@ def _is_twitch_logged_in(auth_state) -> bool:
 @auth_required
 def twitch_login(username=None):
     """Start the Twitch login process"""
-    if tdm_instance is None or main_event_loop is None:
+    if tdm_instance is None:
         return jsonify({'error': 'Miner not initialized'}), 503
     auth_state = tdm_instance._auth_state
     if _is_twitch_logged_in(auth_state):
@@ -521,18 +521,9 @@ def twitch_login(username=None):
             'message': 'Already logged in',
             'authorized': True,
         })
-    # The browser opens on the machine running the miner, so only do that if the user is there.
-    # Otherwise (Docker, remote access), they have to paste the resulting address in.
-    use_browser = (
-        os.environ.get('DOCKER_CONTAINER') != 'true'
-        and request.remote_addr in ('127.0.0.1', '::1')
-    )
-    if use_browser:
-        main_event_loop.call_soon_threadsafe(auth_state.start_web_browser_login)
     return jsonify({
         'success': True,
-        'login_url': auth_state.login_url,
-        'browser': use_browser,
+        'login_url': str(auth_state.web_login_url),
     })
 
 
@@ -569,7 +560,6 @@ def twitch_check_auth(username=None):
     return jsonify({
         'success': True,
         'authorized': _is_twitch_logged_in(auth_state),
-        'browser_error': auth_state.web_login_error,
     })
 
 
@@ -1126,16 +1116,6 @@ def reload(username=None):
     except Exception as e:
         logger.error(f"Error reloading miner: {e}")
         return jsonify({'error': str(e)}), 500
-
-
-@app.route('/api/twitch_cancel_auth', methods=['POST'])
-@auth_required
-def twitch_cancel_auth(username=None):
-    """Close the login browser window, if there's one open"""
-    if tdm_instance is None or main_event_loop is None:
-        return jsonify({'error': 'Miner not initialized'}), 503
-    main_event_loop.call_soon_threadsafe(tdm_instance._auth_state.cancel_web_browser_login)
-    return jsonify({'success': True, 'message': 'Authentication cancelled'})
 
 
 @app.route('/api/active_drop')

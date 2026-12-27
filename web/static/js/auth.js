@@ -18,6 +18,7 @@ const REDIRECT_PATTERN = /^https:\/\/www\.twitch\.tv\/\S*#access_token=\w+/;
 
 let authCheckInterval = null;
 let lastSubmittedUrl = null;
+let browserLoginActive = false;
 
 // Exported globally so it can be called from main.js
 window.initiateLogin = function() {
@@ -82,6 +83,13 @@ function showLoginModal(data) {
                 </button>
             </div>
             <div class="p-4">
+                <div id="auth-automatic" class="border-b pb-4 mb-4">
+                    <p class="font-bold mb-1">Automatic</p>
+                    <p>Opens a separate browser window. Log in there with your username and password, and it does the rest.</p>
+                    <button id="auth-browser-button" type="button"
+                        class="mt-2 bg-purple-600 hover:bg-purple-700 text-white font-bold py-2 px-4 rounded">Log in automatically</button>
+                </div>
+                <p id="auth-manual-title" class="font-bold mb-1">Already logged in to Twitch in this browser?</p>
                 <ol class="list-decimal ml-6 mb-3">
                     <li class="mb-3">Log in on the Twitch page. If you get an error with "Sign in with Google", use your username and password.
                         <a id="auth-login-link" target="_blank" rel="noopener noreferrer"
@@ -117,6 +125,10 @@ function showLoginModal(data) {
         const url = event.target.value.trim();
         if (REDIRECT_PATTERN.test(url)) submitToken(url);
     });
+    document.getElementById('auth-automatic').hidden = !data.can_open_browser;
+    document.getElementById('auth-manual-title').hidden = !data.can_open_browser;
+    document.getElementById('auth-browser-button').addEventListener('click', startBrowserLogin);
+    browserLoginActive = false;
     lastSubmittedUrl = null;
     window.addEventListener('focus', submitFromClipboard);
     document.getElementById('close-modal').addEventListener('click', closeLoginModal);
@@ -125,8 +137,30 @@ function showLoginModal(data) {
 function closeLoginModal() {
     stopAuthPolling();
     window.removeEventListener('focus', submitFromClipboard);
+    if (browserLoginActive) {
+        browserLoginActive = false;
+        // closes the login window, if it's still open
+        fetch('/api/twitch_cancel_auth', { method: 'POST', headers: getAuthHeaders() })
+            .catch(error => console.error('Login cancel error:', error));
+    }
     document.getElementById('auth-modal')?.remove();
     resetLoginButton();
+}
+
+function startBrowserLogin() {
+    const button = document.getElementById('auth-browser-button');
+    button.disabled = true;
+    fetch('/api/twitch_browser_login', { method: 'POST', headers: getAuthHeaders() })
+        .then(response => response.json())
+        .then(data => {
+            if (!data.success) throw new Error(data.error);
+            browserLoginActive = true;
+            setAuthStatus('Log in using the window that just opened...', 'purple');
+        })
+        .catch(error => {
+            button.disabled = false;
+            setAuthStatus(error.message || 'Failed to connect to server', 'red');
+        });
 }
 
 // Finishes the login once the user comes back to this tab with the address copied.
@@ -184,6 +218,10 @@ function startAuthPolling() {
                         closeLoginModal();
                         document.getElementById('manual-refresh')?.click();
                     }, 1500);
+                } else if (browserLoginActive && data.browser_error) {
+                    browserLoginActive = false;
+                    document.getElementById('auth-browser-button').disabled = false;
+                    setAuthStatus(data.browser_error, 'red');
                 }
             })
             .catch(error => console.error('Auth check error:', error));

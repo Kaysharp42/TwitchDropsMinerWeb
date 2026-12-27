@@ -212,6 +212,8 @@ class _AuthState:
         self.client_version: str
         # web mode login: set while waiting for a token to be provided via the web interface
         self._web_token: asyncio.Future[str] | None = None
+        self._web_browser_task: asyncio.Task[None] | None = None
+        self.web_login_error: str | None = None
 
     def _hasattrs(self, *attrs: str) -> bool:
         return all(hasattr(self, attr) for attr in attrs)
@@ -289,6 +291,42 @@ class _AuthState:
             return "The miner isn't waiting for a login right now. Please try again in a moment."
         self._web_token.set_result(token)
         return None
+
+    def start_web_browser_login(self, browser_type: str) -> None:
+        self.web_login_error = None
+        if self._web_browser_task is None or self._web_browser_task.done():
+            self._web_browser_task = asyncio.create_task(self._web_browser_login(browser_type))
+
+    def cancel_web_browser_login(self) -> None:
+        if self._web_browser_task is not None:
+            self._web_browser_task.cancel()
+
+    async def _web_browser_login(self, browser_type: str) -> None:
+        # same as '_browser_login', but reports back to the web interface
+        import zendriver
+
+        browser: zendriver.Browser | None = None
+        try:
+            browser = await zendriver.start(browser=browser_type)
+            await browser.get(str(self.web_login_url))
+            while await browser.test_connection() and browser.main_tab is not None:
+                if self._web_token is None:
+                    # already logged in, by using the address
+                    return
+                url = str(browser.main_tab.url)
+                if url.startswith("https://www.twitch.tv/#access_token="):
+                    self.web_login_error = await self.submit_web_token(url)
+                    return
+                await asyncio.sleep(0.5)
+            self.web_login_error = _("login", "browser", "closed_window")
+        except FileNotFoundError:
+            self.web_login_error = _("login", "browser", "not_found")
+        except Exception:
+            logger.exception("Browser login failed")
+            self.web_login_error = "The browser window could not be opened."
+        finally:
+            if browser is not None:
+                await browser.stop()
 
     async def _browser_login(self) -> str:
         if not self._twitch.gui_enabled:

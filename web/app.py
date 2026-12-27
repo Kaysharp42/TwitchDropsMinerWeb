@@ -508,6 +508,14 @@ def _is_twitch_logged_in(auth_state) -> bool:
     return auth_state._logged_in.is_set() and getattr(auth_state, 'user_id', 0) > 0
 
 
+def _can_open_browser() -> bool:
+    # the window opens on the machine running the miner, so the user has to be there to use it
+    return (
+        os.environ.get('DOCKER_CONTAINER') != 'true'
+        and request.remote_addr in ('127.0.0.1', '::1')
+    )
+
+
 @app.route('/api/twitch_login', methods=['POST'])
 @auth_required
 def twitch_login(username=None):
@@ -524,7 +532,40 @@ def twitch_login(username=None):
     return jsonify({
         'success': True,
         'login_url': str(auth_state.web_login_url),
+        'can_open_browser': _can_open_browser(),
     })
+
+
+@app.route('/api/twitch_browser_login', methods=['POST'])
+@auth_required
+def twitch_browser_login(username=None):
+    """Open a separate browser window to log in with, which finishes the login by itself"""
+    if tdm_instance is None or main_event_loop is None:
+        return jsonify({'error': 'Miner not initialized'}), 503
+    if not _can_open_browser():
+        return jsonify({'error': 'Only available on the computer running the miner'}), 403
+    # prefer the browser the user already uses
+    brands = request.headers.get('Sec-CH-UA', '')
+    browser_type = next(
+        (name for brand, name in (
+            ('Microsoft Edge', 'msedge'), ('Brave', 'brave'), ('Google Chrome', 'chrome')
+        ) if brand in brands),
+        'auto',
+    )
+    main_event_loop.call_soon_threadsafe(
+        tdm_instance._auth_state.start_web_browser_login, browser_type
+    )
+    return jsonify({'success': True})
+
+
+@app.route('/api/twitch_cancel_auth', methods=['POST'])
+@auth_required
+def twitch_cancel_auth(username=None):
+    """Close the login browser window, if there's one open"""
+    if tdm_instance is None or main_event_loop is None:
+        return jsonify({'error': 'Miner not initialized'}), 503
+    main_event_loop.call_soon_threadsafe(tdm_instance._auth_state.cancel_web_browser_login)
+    return jsonify({'success': True})
 
 
 @app.route('/api/twitch_submit_token', methods=['POST'])
@@ -560,6 +601,7 @@ def twitch_check_auth(username=None):
     return jsonify({
         'success': True,
         'authorized': _is_twitch_logged_in(auth_state),
+        'browser_error': auth_state.web_login_error,
     })
 
 

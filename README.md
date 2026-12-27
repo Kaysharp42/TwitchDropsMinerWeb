@@ -99,7 +99,7 @@ The dashboard allows you to monitor and control the Twitch Drops Miner from any 
 
 #### How to Use:
 
-1. **Login**: Go to the Login tab and click "Login with Twitch" to authenticate (the actual login prompt will appear in the desktop app)
+1. **Login**: Go to the Login tab and click "Login with Twitch" to authenticate. If you're on the computer running the miner, a Chrome, Edge or Brave window opens for you to log in. Otherwise (Docker, remote access), follow the steps shown to log in and paste the resulting address back
 2. **Switch Channels**: Go to the Channels tab and click "Watch" next to any channel to start watching that stream
 3. **Claim Drops**: When a drop is ready to be claimed, go to the Inventory tab and click "Claim Now" next to the completed drop
 4. **Monitor Progress**: The dashboard shows your current mining status and drop progress in real-time

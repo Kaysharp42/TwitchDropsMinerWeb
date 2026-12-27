@@ -5,11 +5,11 @@ from time import sleep
 from datetime import datetime, timezone
 from flask import Flask, render_template, jsonify, request, redirect, url_for, make_response
 from flask_cors import CORS
+import asyncio
 import os
 import sys
 import logging
 import time
-import requests
 import json
 
 # Add parent directory to path for imports
@@ -18,7 +18,7 @@ sys.path.append(parent_dir)
 
 # Import from main project
 from constants import State
-from utils import Game, create_nonce, CHARS_HEX_LOWER
+from utils import Game
 from version import __version__
 
 # Make sure the current directory is in the path so we can import auth.py
@@ -504,294 +504,73 @@ def inventory(username=None):
         return jsonify({'error': str(e)}), 500
 
 
+def _is_twitch_logged_in(auth_state) -> bool:
+    return auth_state._logged_in.is_set() and getattr(auth_state, 'user_id', 0) > 0
+
+
 @app.route('/api/twitch_login', methods=['POST'])
 @auth_required
 def twitch_login(username=None):
-    """Handle user login through the web interface"""
-    if tdm_instance is None:
+    """Start the Twitch login process"""
+    if tdm_instance is None or main_event_loop is None:
         return jsonify({'error': 'Miner not initialized'}), 503
-    try:
-        data = request.get_json() or {}  # Use empty dict if no data provided
-        
-        twitch = tdm_instance
-          # Check if already logged in
-        if hasattr(twitch, '_auth_state') and hasattr(twitch._auth_state, 'user_id') and twitch._auth_state.user_id != 0:
-            return jsonify({
-                'success': True,
-                'message': 'Already logged in',
-                'username': twitch.username if hasattr(twitch, 'username') else str(twitch._auth_state.user_id)
-            })
-            
-        # Trigger login in the app
-        if not hasattr(twitch, '_auth_state'):
-            return jsonify({'error': 'Auth state not available'}), 500
-        
-        # Start OAuth device code flow
-        # This is an asynchronous operation but we need to handle it synchronously in the Flask route
-        # So we'll start the auth process and return the device code info to show in the UI
-        
-        # Get client info from the instance
-        client_info = twitch._client_type
-        
-        # Create necessary attributes if they don't exist
-        if not hasattr(twitch._auth_state, 'device_id'):
-            # Generate a device ID if not exists
-            twitch._auth_state.device_id = create_nonce(CHARS_HEX_LOWER, 16)
-            
-        # Prepare headers for OAuth request  
-        headers = {
-            "Accept": "application/json",
-            "Accept-Encoding": "gzip",
-            "Accept-Language": "en-US",
-            "Cache-Control": "no-cache",
-            "Client-Id": client_info.CLIENT_ID,
-            "Host": "id.twitch.tv",
-            "Origin": str(client_info.CLIENT_URL),
-            "Pragma": "no-cache",
-            "Referer": str(client_info.CLIENT_URL),
-            "User-Agent": client_info.USER_AGENT,
-            "X-Device-Id": twitch._auth_state.device_id,
-        }
-          # Make request to get device code
-        try:
-            logger.info(f"Making OAuth device request with client ID: {client_info.CLIENT_ID}")
-            session = requests.Session()
-            response = session.post(
-                "https://id.twitch.tv/oauth2/device",
-                headers=headers,
-                data={
-                    "client_id": client_info.CLIENT_ID,
-                    "scopes": ""
-                }
-            )
-            
-            if response.status_code != 200:
-                error_msg = f"Failed to get device code: {response.text}"
-                logger.error(error_msg)
-                return jsonify({'error': error_msg}), 500
-                
-            logger.info("Successfully received device code from Twitch")
-        except Exception as req_error:
-            error_msg = f"Request to Twitch OAuth endpoint failed: {str(req_error)}"
-            logger.error(error_msg)
-            return jsonify({'error': error_msg}), 500
-            
-        # Parse response
-        response_json = response.json()
-        device_code = response_json["device_code"]
-        user_code = response_json["user_code"]
-        verification_uri = response_json["verification_uri"]
-        interval = response_json["interval"]
-        expires_in = response_json["expires_in"]
-          # Store these values in session for later use
-        session_data = {
-            'device_code': device_code,
-            'client_id': client_info.CLIENT_ID,
-            'interval': interval,
-            'expires_at': time.time() + expires_in
-        }
-        
-        # Save this data to use in the polling endpoint
-        if not hasattr(app.config, 'get'):
-            # Initialize the OAUTH_SESSION if app.config doesn't have get method
-            app.config.update({'OAUTH_SESSION': session_data})
-        else:
-            app.config['OAUTH_SESSION'] = session_data
-          # Return the information needed for the frontend
+    auth_state = tdm_instance._auth_state
+    if _is_twitch_logged_in(auth_state):
         return jsonify({
             'success': True,
-            'message': 'Please authorize this device on Twitch',
-            'verification_uri': verification_uri,
-            'user_code': user_code,
-            'interval': interval,
-            'expires_in': expires_in
+            'message': 'Already logged in',
+            'authorized': True,
         })
+    # The browser opens on the machine running the miner, so only do that if the user is there.
+    # Otherwise (Docker, remote access), they have to paste the resulting address in.
+    use_browser = (
+        os.environ.get('DOCKER_CONTAINER') != 'true'
+        and request.remote_addr in ('127.0.0.1', '::1')
+    )
+    if use_browser:
+        main_event_loop.call_soon_threadsafe(auth_state.start_web_browser_login)
+    return jsonify({
+        'success': True,
+        'login_url': auth_state.login_url,
+        'browser': use_browser,
+    })
+
+
+@app.route('/api/twitch_submit_token', methods=['POST'])
+@auth_required
+def twitch_submit_token(username=None):
+    """Finish the login, using the address Twitch redirected the user to"""
+    if tdm_instance is None or main_event_loop is None:
+        return jsonify({'error': 'Miner not initialized'}), 503
+    url = (request.get_json(silent=True) or {}).get('url')
+    if not isinstance(url, str):
+        return jsonify({'error': 'No address provided'}), 400
+    future = asyncio.run_coroutine_threadsafe(
+        tdm_instance._auth_state.submit_web_token(url), main_event_loop
+    )
+    try:
+        error = future.result(timeout=30)
     except Exception as e:
-        logger.error(f"Error during login: {e}")
-        return jsonify({'error': str(e)}), 500
+        future.cancel()
+        logger.error(f"Error submitting the login token: {type(e).__name__}")
+        return jsonify({'error': 'Could not verify the login with Twitch. Please try again.'}), 502
+    if error is not None:
+        return jsonify({'error': error}), 400
+    return jsonify({'success': True})
 
 
 @app.route('/api/twitch_check_auth', methods=['GET'])
 @auth_required
 def twitch_check_auth(username=None):
-    """Poll for OAuth device code authorization status"""
+    """Poll for the login status"""
     if tdm_instance is None:
         return jsonify({'error': 'Miner not initialized'}), 503
-        
-    try:
-        # Check if we have an active OAuth session
-        oauth_session = app.config.get('OAUTH_SESSION')
-        if not oauth_session:
-            return jsonify({'error': 'No active OAuth session'}), 400
-            
-        # Check if the session has expired
-        if time.time() > oauth_session.get('expires_at', 0):
-            app.config['OAUTH_SESSION'] = None
-            return jsonify({'error': 'OAuth session expired', 'expired': True}), 400
-            
-        twitch = tdm_instance
-        client_info = twitch._client_type
-            
-        # Prepare headers
-        headers = {
-            "Accept": "application/json",
-            "Accept-Encoding": "gzip",
-            "Accept-Language": "en-US",
-            "Cache-Control": "no-cache",
-            "Client-Id": client_info.CLIENT_ID,
-            "Host": "id.twitch.tv",
-            "Origin": str(client_info.CLIENT_URL),
-            "Pragma": "no-cache", 
-            "Referer": str(client_info.CLIENT_URL),
-            "User-Agent": client_info.USER_AGENT,
-            "X-Device-Id": twitch._auth_state.device_id,
-        }
-        
-        # Make request to check token status
-        session = requests.Session()
-        response = session.post(
-            "https://id.twitch.tv/oauth2/token",
-            headers=headers,
-            data={
-                "client_id": oauth_session['client_id'],
-                "device_code": oauth_session['device_code'],
-                "grant_type": "urn:ietf:params:oauth:grant-type:device_code"
-            }
-        )
-        
-        if response.status_code == 200:
-            # Success - user has authorized
-            response_json = response.json()
-            access_token = response_json["access_token"]
-            twitch._auth_state.access_token = access_token
-              # The invalidate() method only removes the access token attribute but doesn't trigger validation
-            # We need to manually handle cookie creation to complete the login
-            try:
-                # Save the auth token to cookie
-                if hasattr(twitch, '_session') and twitch._session:
-                    # Get the cookie jar from session
-                    jar = twitch._session.cookie_jar
-                    client_info = twitch._client_type
-                    
-                    # Create and set the auth cookie
-                    cookie = {"auth-token": access_token}
-                    jar.update_cookies(cookie, client_info.CLIENT_URL)
-                    
-                    # Set device_id if not already set
-                    if hasattr(twitch._auth_state, 'device_id'):
-                        cookie["unique_id"] = twitch._auth_state.device_id
-                    
-                    # Save cookies to disk
-                    from constants import COOKIES_PATH
-                    jar.save(COOKIES_PATH)
-                    
-                    # Mark as logged in and save the fact we're currently validating
-                    if hasattr(twitch._auth_state, '_logged_in'):
-                        twitch._auth_state._logged_in.set()
-                        app.config['VALIDATING_AUTH'] = True
-                        logger.info("Auth token saved to cookies, login event set")
-                
-                # Set session to None so we don't keep polling
-                app.config['OAUTH_SESSION'] = None                # Instead of running validation in a separate thread with its own event loop,
-                # we'll set up necessary attributes directly to complete the login process
-                try:
-                    if not hasattr(twitch._auth_state, 'session_id'):
-                        # Generate a session ID if not exists
-                        from utils import create_nonce, CHARS_HEX_LOWER
-                        twitch._auth_state.session_id = create_nonce(CHARS_HEX_LOWER, 16)
-                     # Get the actual user_id by validating the access token
-                    access_token = twitch._auth_state.access_token
-                    validation_headers = {"Authorization": f"OAuth {access_token}"}
-                    validation_session = requests.Session()
-                    validation_response = validation_session.get(
-                        "https://id.twitch.tv/oauth2/validate",
-                        headers=validation_headers
-                    )
-
-                    if validation_response.status_code == 200:
-                        validation_data = validation_response.json()
-                        # Set the actual user_id from the validation response
-                        twitch._auth_state.user_id = int(validation_data["user_id"])
-                        logger.info(f"Got actual user ID: {twitch._auth_state.user_id}")
-                    else:
-                        # If validation fails, log out instead of using temporary ID
-                        logger.warning("Could not validate token, logging out")
-
-                        # Clear access token
-                        if hasattr(twitch._auth_state, 'access_token'):
-                            delattr(twitch._auth_state, 'access_token')
-
-                        # Reset user_id to 0
-                        twitch._auth_state.user_id = 0
-
-                        # Clear the logged_in flag
-                        if hasattr(twitch._auth_state, '_logged_in'):
-                            twitch._auth_state._logged_in.clear()
-
-                        # Clear cookies related to authentication
-                        if hasattr(twitch, '_session') and twitch._session is not None:
-                            cookie_jar = twitch._session.cookie_jar
-                            client_info = twitch._client_type
-                            # Clear the auth token from cookies
-                            if hasattr(client_info, 'CLIENT_URL') and client_info.CLIENT_URL.host:
-                                cookie_jar.clear_domain(client_info.CLIENT_URL.host)
-
-                            # Save the updated cookies
-                            from constants import COOKIES_PATH
-                            cookie_jar.save(COOKIES_PATH)
-
-                        # Call invalidate if it exists
-                        if hasattr(twitch._auth_state, 'invalidate'):
-                            twitch._auth_state.invalidate()
-
-                        # Set validation state to complete and clear OAuth session
-                        app.config['VALIDATING_AUTH'] = False
-                        app.config['OAUTH_SESSION'] = None
-
-                        # Change state to IDLE if possible
-                        if hasattr(twitch, 'change_state') and hasattr(State, 'IDLE'):
-                            twitch.change_state(State.IDLE)
-    
-                    
-                    # Mark as logged in
-                    if hasattr(twitch._auth_state, '_logged_in'):
-                        twitch._auth_state._logged_in.set()
-                    
-                    logger.info("Auth token saved, login event set. User now has temporary ID.")
-                    
-                    # Set validation state to complete
-                    app.config['VALIDATING_AUTH'] = False
-                    
-                except Exception as e:
-                    logger.error(f"Error setting up auth state: {e}")
-                    app.config['VALIDATING_AUTH'] = False
-                
-                # Trigger a state change to force the app to reload with the new auth
-                twitch.save(force=True)
-            except Exception as e:
-                logger.error(f"Error setting cookie during login: {e}")
-            return jsonify({
-                'success': True,
-                'message': 'Authorization successful',
-                'authorized': True
-            })
-        elif response.status_code == 400:
-            # User hasn't entered the code yet
-            return jsonify({
-                'success': True,
-                'message': 'Waiting for authorization',
-                'authorized': False
-            })
-        else:
-            # Some other error
-            return jsonify({
-                'error': f'Error checking authorization: {response.text}',
-                'authorized': False
-            }), 500
-
-    except Exception as e:
-        logger.error(f"Error checking auth status: {e}")
-        return jsonify({'error': str(e)}), 500
+    auth_state = tdm_instance._auth_state
+    return jsonify({
+        'success': True,
+        'authorized': _is_twitch_logged_in(auth_state),
+        'browser_error': auth_state.web_login_error,
+    })
 
 
 @app.route('/api/twitch_validate_auth', methods=['GET'])
@@ -805,7 +584,7 @@ def twitch_validate_auth(username=None):
         twitch = tdm_instance
         
         # Check if validation is still in progress
-        validating = app.config.get('VALIDATING_AUTH', False)
+        validating = False
           # Get current username from auth_state if available
         username = None
         user_id = None
@@ -1352,41 +1131,11 @@ def reload(username=None):
 @app.route('/api/twitch_cancel_auth', methods=['POST'])
 @auth_required
 def twitch_cancel_auth(username=None):
-    """Handle cancellation of OAuth authentication process"""
-    if tdm_instance is None:
+    """Close the login browser window, if there's one open"""
+    if tdm_instance is None or main_event_loop is None:
         return jsonify({'error': 'Miner not initialized'}), 503
-    
-    try:
-        twitch = tdm_instance
-        
-        # Clear OAuth session
-        app.config['OAUTH_SESSION'] = None
-        
-        # If auth state exists, ensure it's properly invalidated
-        if hasattr(twitch, '_auth_state'):
-            # Remove access_token if it exists
-            if hasattr(twitch._auth_state, 'access_token'):
-                twitch._auth_state.invalidate()
-            else:
-                # Even if there's no access_token, we still need to clear the logged_in flag
-                if hasattr(twitch._auth_state, '_logged_in'):
-                    twitch._auth_state._logged_in.clear()
-            
-            # Make sure user_id is reset to 0 if it exists
-            if hasattr(twitch._auth_state, 'user_id'):
-                twitch._auth_state.user_id = 0
-        
-        # Reset validation state if it exists
-        app.config['VALIDATING_AUTH'] = False
-        
-        logger.info("OAuth authentication cancelled by user")
-        return jsonify({
-            'success': True,
-            'message': 'Authentication cancelled'
-        })
-    except Exception as e:
-        logger.error(f"Error handling auth cancellation: {e}")
-        return jsonify({'error': str(e)}), 500
+    main_event_loop.call_soon_threadsafe(tdm_instance._auth_state.cancel_web_browser_login)
+    return jsonify({'success': True, 'message': 'Authentication cancelled'})
 
 
 @app.route('/api/active_drop')

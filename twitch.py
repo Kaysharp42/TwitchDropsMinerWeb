@@ -210,6 +210,10 @@ class _AuthState:
         self.session_id: str
         self.access_token: str
         self.client_version: str
+        # web mode login: set while waiting for a token to be provided via the web interface
+        self._web_token: asyncio.Future[str] | None = None
+        self._web_browser_task: asyncio.Task[None] | None = None
+        self.web_login_error: str | None = None
 
     def _hasattrs(self, *attrs: str) -> bool:
         return all(hasattr(self, attr) for attr in attrs)
@@ -243,7 +247,91 @@ class _AuthState:
         if self._twitch.gui_enabled:
             self._twitch.gui.help._invalidate_button.config(state="disabled")
 
+    @property
+    def login_url(self) -> str:
+        client_id = self._twitch._client_type.CLIENT_ID
+        return (
+            f"https://www.twitch.tv/login?client_id={client_id}&"
+            f"redirect_params=client_id%3D{client_id}%26"
+            "redirect_uri%3Dhttps%253A%252F%252Fwww.twitch.tv%252F%26response_type%3Dtoken"
+        )
+
+    async def _web_login(self) -> str:
+        """
+        Web mode has no login form, so wait for the web interface to provide a token instead.
+        """
+        logger.info("Login required, waiting for the web interface")
+        self._web_token = asyncio.get_running_loop().create_future()
+        try:
+            return await self._web_token
+        finally:
+            self._web_token = None
+
+    async def submit_web_token(self, text: str) -> str | None:
+        """
+        Finish the web mode login, using the address Twitch redirects to after logging in.
+        Returns an error message, or None on success.
+        """
+        match = re.search(r'#access_token=(\w+)', text, re.I)
+        if match is None:
+            return _("login", "browser", "no_token")
+        token = match.group(1)
+        # check the token here, so that a wrong one can be reported back and tried again
+        async with self._twitch.request(
+            "GET",
+            "https://id.twitch.tv/oauth2/validate",
+            headers={"Authorization": f"OAuth {token}"},
+        ) as response:
+            if response.status != 200:
+                return "Twitch rejected this token. Please log in again."
+            validate_response = await response.json()
+        if validate_response["client_id"] != self._twitch._client_type.CLIENT_ID:
+            return "This token belongs to a different app. Please use the login link provided."
+        if self._web_token is None or self._web_token.done():
+            return "The miner isn't waiting for a login right now. Please try again in a moment."
+        self._web_token.set_result(token)
+        return None
+
+    def start_web_browser_login(self) -> None:
+        self.web_login_error = None
+        if self._web_browser_task is None or self._web_browser_task.done():
+            self._web_browser_task = asyncio.create_task(self._web_browser_login())
+
+    def cancel_web_browser_login(self) -> None:
+        if self._web_browser_task is not None:
+            self._web_browser_task.cancel()
+
+    async def _web_browser_login(self) -> None:
+        # same as '_browser_login', but reports back to the web interface
+        import zendriver
+
+        browser: zendriver.Browser | None = None
+        try:
+            browser = await zendriver.start()
+            await browser.get(self.login_url)
+            while await browser.test_connection() and browser.main_tab is not None:
+                if self._web_token is None:
+                    # already logged in, by pasting the address in
+                    return
+                url = str(browser.main_tab.url)
+                if url.startswith("https://www.twitch.tv/#access_token="):
+                    self.web_login_error = await self.submit_web_token(url)
+                    return
+                await asyncio.sleep(0.5)
+            self.web_login_error = _("login", "browser", "closed_window")
+        except FileNotFoundError:
+            self.web_login_error = _("login", "browser", "not_found")
+        except Exception:
+            logger.exception("Browser login failed")
+            self.web_login_error = "The browser could not be opened."
+        finally:
+            if browser is not None:
+                await browser.stop()
+
     async def _browser_login(self) -> str:
+        if not self._twitch.gui_enabled:
+            return await self._web_login()
+
         import zendriver
 
         gui_print = self._twitch.gui.print
@@ -264,11 +352,7 @@ class _AuthState:
             browser: zendriver.Browser | None = None
             try:
                 browser = await zendriver.start()
-                await browser.get(
-                    f"https://www.twitch.tv/login?client_id={client_info.CLIENT_ID}&"
-                    f"redirect_params=client_id%3D{client_info.CLIENT_ID}%26"
-                    "redirect_uri%3Dhttps%253A%252F%252Fwww.twitch.tv%252F%26response_type%3Dtoken"
-                )
+                await browser.get(self.login_url)
                 # auto login
                 # username_input = await page.select("#login-username")
                 # password_input = await page.select("#password-input")
@@ -570,7 +654,7 @@ class Twitch:
         # Do not modify the default, safe values.
         self._qgl_limiter = RateLimiter(capacity=5, window=1)
         # Client type, session and auth
-        self._client_type: ClientInfo = ClientType.SMARTBOX
+        self._client_type: ClientInfo = ClientType.ANDROID_APP
         self._session: aiohttp.ClientSession | None = None
         self._auth_state: _AuthState = _AuthState(self)
         self.gui_enabled = self.settings.gui_enabled
@@ -1696,7 +1780,11 @@ class Twitch:
         inventory_data: dict[str, JsonType] = {c["id"]: c for c in ongoing_campaigns}
         # fetch general available campaigns data (campaigns)
         response = await self.gql_request(GQL_QUERIES["Campaigns"])
-        available_list: list[JsonType] = response["data"]["currentUser"]["dropCampaigns"] or []
+        available_list: list[JsonType] | None = response["data"]["currentUser"]["dropCampaigns"]
+        if available_list is None:
+            # Twitch does this silently for clients that aren't allowed to see the campaigns
+            logger.warning("Twitch returned no campaigns list, new campaigns can't be discovered")
+            available_list = []
         applicable_statuses = ("ACTIVE", "UPCOMING")
         available_campaigns: dict[str, JsonType] = {
             c["id"]: c
